@@ -1,0 +1,951 @@
+#include <blockchain/blockchain.h>
+#include <blockchain/crypto.h>
+#include <blockchain/merge_session.h>
+#include <blockchain/seal_manager.h>
+#include <blockchain/serializer.h>
+#include <blockchain/storage.h>
+#include <blockchain/validator.h>
+#include <records/codec.h>
+#include <records/types.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace blockchain;
+using namespace records;
+
+// ── Constants ─────────────────────────────────────────────────────────────────
+
+// First leaf (depth 31): all user writes go to this branch by default.
+static constexpr NodeIndex DEFAULT_LEAF = 0x7FFF'FFFFu;   // 2^31 − 1
+
+// ── Hex utilities ─────────────────────────────────────────────────────────────
+
+static std::string to_hex(const uint8_t* data, size_t len) {
+    std::ostringstream ss;
+    ss << std::hex << std::setfill('0');
+    for (size_t i = 0; i < len; ++i)
+        ss << std::setw(2) << static_cast<unsigned>(data[i]);
+    return ss.str();
+}
+
+template<size_t N>
+static std::string to_hex(const std::array<uint8_t, N>& a) {
+    return to_hex(a.data(), N);
+}
+
+static bool from_hex(const std::string& s, uint8_t* out, size_t expected) {
+    if (s.size() != expected * 2) return false;
+    for (size_t i = 0; i < expected; ++i) {
+        unsigned byte = 0;
+        auto sub = s.substr(i * 2, 2);
+        if (std::sscanf(sub.c_str(), "%02x", &byte) != 1) return false;
+        out[i] = static_cast<uint8_t>(byte);
+    }
+    return true;
+}
+
+// First `n` bytes as hex + "..." for compact display.
+static std::string short_hex(const std::array<uint8_t, 32>& a, size_t n = 8) {
+    return to_hex(a.data(), n) + "...";
+}
+
+static std::vector<uint8_t> from_hex_vec(const std::string& s) {
+    if (s.size() % 2 != 0)
+        throw std::runtime_error("odd-length hex string");
+    std::vector<uint8_t> result(s.size() / 2);
+    if (!result.empty() && !from_hex(s, result.data(), result.size()))
+        throw std::runtime_error("invalid hex characters");
+    return result;
+}
+
+// ── Key store ─────────────────────────────────────────────────────────────────
+// Each .key file: 32-byte PublicKey || 64-byte SecretKey = 96 bytes.
+
+static fs::path key_path(const fs::path& data_dir, NodeIndex idx) {
+    return data_dir / "keys" / (std::to_string(idx) + ".key");
+}
+
+static void save_keypair(const fs::path& data_dir, NodeIndex idx, const KeyPair& kp) {
+    fs::create_directories(data_dir / "keys");
+    std::ofstream f(key_path(data_dir, idx), std::ios::binary | std::ios::trunc);
+    if (!f) throw std::runtime_error("cannot write key file for node " + std::to_string(idx));
+    f.write(reinterpret_cast<const char*>(kp.pub.bytes.data()), 32);
+    f.write(reinterpret_cast<const char*>(kp.sec.bytes.data()), 64);
+}
+
+static KeyPair load_keypair(const fs::path& data_dir, NodeIndex idx) {
+    std::ifstream f(key_path(data_dir, idx), std::ios::binary);
+    if (!f) throw std::runtime_error(
+        "key not found for node " + std::to_string(idx) +
+        " — run: bc identity create");
+    KeyPair kp{};
+    f.read(reinterpret_cast<char*>(kp.pub.bytes.data()), 32);
+    f.read(reinterpret_cast<char*>(kp.sec.bytes.data()), 64);
+    if (!f) throw std::runtime_error("key file truncated for node " + std::to_string(idx));
+    return kp;
+}
+
+static UserId load_user_id(const fs::path& data_dir) {
+    return load_keypair(data_dir, 0).pub;
+}
+
+// ── Argument helpers ──────────────────────────────────────────────────────────
+
+// All flags that consume a following value (used by get_positionals to skip them).
+static const std::set<std::string> VALUE_FLAGS = {
+    "--data-dir", "--leaf", "--tag", "--kind", "--part",
+    "--value", "--chain",
+    "--agent", "--action", "--hours", "--start", "--input", "--output",
+    "--work", "--quality", "--hours-raw", "--labor-units",
+    "--peer-tip", "--draft", "--co-sig", "--mode", "--user", "--idx",
+};
+
+// Returns all non-flag arguments in order.
+static std::vector<std::string> get_positionals(int argc, char** argv) {
+    std::vector<std::string> result;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (VALUE_FLAGS.count(a)) { ++i; continue; }  // skip --flag VALUE
+        if (a.rfind("--", 0) == 0) continue;           // skip standalone flags
+        result.push_back(a);
+    }
+    return result;
+}
+
+// First value for --flag, or default.
+static std::string flag_val(int argc, char** argv,
+                             const std::string& flag,
+                             const std::string& def = "") {
+    for (int i = 1; i < argc - 1; ++i)
+        if (std::string(argv[i]) == flag) return argv[i + 1];
+    return def;
+}
+
+// All values for repeated --flag v1 --flag v2 → ["v1", "v2"].
+static std::vector<std::string> flag_all(int argc, char** argv,
+                                          const std::string& flag) {
+    std::vector<std::string> result;
+    for (int i = 1; i < argc - 1; ++i)
+        if (std::string(argv[i]) == flag) result.push_back(argv[i + 1]);
+    return result;
+}
+
+// ── Leaf index parser ─────────────────────────────────────────────────────────
+
+static NodeIndex parse_leaf_index(int argc, char** argv) {
+    const auto s = flag_val(argc, argv, "--leaf");
+    if (s.empty()) return DEFAULT_LEAF;
+    unsigned long long v = 0;
+    try { v = std::stoull(s, nullptr, 0); }
+    catch (...) { throw std::runtime_error("--leaf: invalid index: " + s); }
+    if (v > 0xFFFF'FFFEu || !is_leaf_node(static_cast<NodeIndex>(v)))
+        throw std::runtime_error(
+            "--leaf " + s + " is not a valid leaf (depth must be 31, range 0x7FFFFFFF..0xFFFFFFFE)");
+    return static_cast<NodeIndex>(v);
+}
+
+// ── Ref parser ("<chain_64hex>/<hash_64hex>") ─────────────────────────────────
+
+static Ref parse_ref(const std::string& s) {
+    const auto slash = s.find('/');
+    if (slash == std::string::npos)
+        throw std::runtime_error("expected <chain_hex>/<hash_hex>, got: " + s);
+    Ref ref{};
+    if (!from_hex(s.substr(0, slash), ref.chain.data(), 32) ||
+        !from_hex(s.substr(slash + 1), ref.hash.data(), 32))
+        throw std::runtime_error("invalid hex in ref: " + s);
+    return ref;
+}
+
+// ── ResourceQty parser ("name:qty:unit") ─────────────────────────────────────
+
+static ResourceQty parse_rq(const std::string& s) {
+    const auto p1 = s.find(':');
+    if (p1 == std::string::npos) throw std::runtime_error("bad resource format: " + s);
+    const auto p2 = s.find(':', p1 + 1);
+    if (p2 == std::string::npos) throw std::runtime_error("bad resource format: " + s);
+    return { s.substr(0, p1), std::stod(s.substr(p1 + 1, p2 - p1 - 1)), s.substr(p2 + 1) };
+}
+
+// ── Record summary for list ───────────────────────────────────────────────────
+
+static std::string record_summary(const Record& rec) {
+    return std::visit([](const auto& r) -> std::string {
+        using T = std::decay_t<decltype(r)>;
+        std::ostringstream ss;
+        if constexpr (std::is_same_v<T, Concept>) {
+            ss << "[Concept]     \"" << r.text << "\"";
+            if (!r.tags.empty()) {
+                ss << "  tags:[";
+                for (size_t i = 0; i < r.tags.size(); ++i) { if (i) ss << ","; ss << r.tags[i]; }
+                ss << "]";
+            }
+        } else if constexpr (std::is_same_v<T, ConceptLink>) {
+            ss << "[ConceptLink] " << short_hex(r.from.hash)
+               << " -[" << r.kind << "]-> " << short_hex(r.to.hash);
+        } else if constexpr (std::is_same_v<T, Composite>) {
+            ss << "[Composite]   \"" << r.title << "\"  parts:" << r.parts.size();
+        } else if constexpr (std::is_same_v<T, Copy>) {
+            ss << "[Copy]        src:"
+               << short_hex(r.source.chain) << "/" << short_hex(r.source.hash);
+        } else if constexpr (std::is_same_v<T, Reaction>) {
+            const int v = static_cast<int>(r.value);
+            ss << "[Reaction]    target:"
+               << short_hex(r.target.chain) << "/" << short_hex(r.target.hash)
+               << "  value:" << (v >= 0 ? "+" : "") << v;
+        } else if constexpr (std::is_same_v<T, Specialty>) {
+            ss << "[Specialty]   \"" << r.name << "\"";
+        } else if constexpr (std::is_same_v<T, Grade>) {
+            ss << "[Grade]       spec:" << short_hex(r.specialty.hash)
+               << "  level:" << static_cast<int>(r.level);
+        } else if constexpr (std::is_same_v<T, Worker>) {
+            ss << "[Worker]      chain:" << short_hex(r.chain);
+        } else if constexpr (std::is_same_v<T, WorkRecord>) {
+            ss << "[WorkRecord]  \"" << r.action << "\"  " << r.hours << "h";
+            if (!r.inputs.empty())  ss << "  in:"  << r.inputs.size();
+            if (!r.outputs.empty()) ss << "  out:" << r.outputs.size();
+        } else if constexpr (std::is_same_v<T, Acceptance>) {
+            ss << "[Acceptance]  work:" << short_hex(r.work.hash)
+               << "  " << r.labor_units << " labor-h"
+               << "  quality:" << r.quality;
+        }
+        return ss.str();
+    }, rec);
+}
+
+// ── Open storage helper ───────────────────────────────────────────────────────
+
+struct Context {
+    LmdbStorage storage;
+    Validator   validator;
+    Blockchain  bc;
+    UserId      user_id;
+    KeyPair     working_kp;
+    NodeIndex   leaf;
+
+    Context(const fs::path& data_dir, NodeIndex leaf_index)
+        : storage   (data_dir / "db")
+        , validator (storage)
+        , bc        (storage, validator)
+        , user_id   (load_user_id(data_dir))
+        , working_kp(load_keypair(data_dir, leaf_index))
+        , leaf      (leaf_index)
+    {}
+};
+
+// ── Write helper: encode + append DATA block ──────────────────────────────────
+
+static int cmd_write(const fs::path& data_dir, NodeIndex leaf, const Record& rec) {
+    Context ctx(data_dir, leaf);
+    const auto payload = Codec::encode(rec);
+    const auto now     = static_cast<Timestamp>(std::time(nullptr));
+    const auto block   = ctx.bc.append_data_block(
+        ctx.user_id, leaf, payload, ctx.working_kp, now);
+    const auto hash    = Crypto::hash_block(block);
+    std::cout << "block #" << block.address.block_index
+              << "  hash: " << to_hex(hash.bytes) << "\n";
+    return 0;
+}
+
+// ── Merge state persistence ───────────────────────────────────────────────────
+// Saved between 'merge create' and 'merge finalize' in data_dir/merge/<leaf>.state.
+// Format (all LE): partner_pubkey(32) | draft_block_index(4) | tip_len(4) | peer_tip_cbor(N)
+
+struct MergeState {
+    PublicKey            partner_pubkey;
+    BlockIndex           draft_block_index;
+    std::vector<uint8_t> peer_tip_cbor;
+};
+
+static fs::path merge_state_path(const fs::path& data_dir, NodeIndex leaf) {
+    return data_dir / "merge" / (std::to_string(leaf) + ".state");
+}
+
+static void save_merge_state(const fs::path& data_dir, NodeIndex leaf,
+                              const MergeState& state) {
+    const auto path = merge_state_path(data_dir, leaf);
+    fs::create_directories(path.parent_path());
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f) throw std::runtime_error("cannot write merge state: " + path.string());
+
+    f.write(reinterpret_cast<const char*>(state.partner_pubkey.bytes.data()), 32);
+
+    auto le32 = [](uint32_t v, std::ofstream& out) {
+        uint8_t b[4] = { uint8_t(v), uint8_t(v>>8), uint8_t(v>>16), uint8_t(v>>24) };
+        out.write(reinterpret_cast<const char*>(b), 4);
+    };
+    le32(state.draft_block_index, f);
+    le32(static_cast<uint32_t>(state.peer_tip_cbor.size()), f);
+    if (!state.peer_tip_cbor.empty())
+        f.write(reinterpret_cast<const char*>(state.peer_tip_cbor.data()),
+                static_cast<std::streamsize>(state.peer_tip_cbor.size()));
+
+    if (!f) throw std::runtime_error("write error for merge state: " + path.string());
+}
+
+static MergeState load_merge_state(const fs::path& data_dir, NodeIndex leaf) {
+    const auto path = merge_state_path(data_dir, leaf);
+    std::ifstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error(
+        "merge state not found — run 'bc merge create --peer-tip HEX' first");
+
+    MergeState state{};
+    f.read(reinterpret_cast<char*>(state.partner_pubkey.bytes.data()), 32);
+
+    auto read_le32 = [](std::ifstream& in) -> uint32_t {
+        uint8_t b[4];
+        in.read(reinterpret_cast<char*>(b), 4);
+        return b[0] | (uint32_t(b[1])<<8) | (uint32_t(b[2])<<16) | (uint32_t(b[3])<<24);
+    };
+    state.draft_block_index = read_le32(f);
+    const uint32_t tip_len  = read_le32(f);
+    if (tip_len > 0) {
+        state.peer_tip_cbor.resize(tip_len);
+        f.read(reinterpret_cast<char*>(state.peer_tip_cbor.data()), tip_len);
+    }
+    if (!f) throw std::runtime_error("merge state file truncated");
+    return state;
+}
+
+// ── Commands ──────────────────────────────────────────────────────────────────
+
+static int cmd_identity_create(const fs::path& data_dir) {
+    if (fs::exists(key_path(data_dir, 0))) {
+        std::cerr << "Identity already exists in " << data_dir
+                  << " — run: bc identity show\n";
+        return 1;
+    }
+
+    std::cerr << "Generating keys for 32 nodes (root → default branch)...\n";
+
+    const auto path_idxs = path_indices(DEFAULT_LEAF);  // 32 indices: root to leaf
+    std::unordered_map<NodeIndex, KeyPair> key_map;
+    key_map.reserve(path_idxs.size());
+    for (NodeIndex idx : path_idxs) {
+        auto kp = Crypto::generate_keypair();
+        save_keypair(data_dir, idx, kp);
+        key_map[idx] = kp;
+    }
+
+    fs::create_directories(data_dir / "db");
+    LmdbStorage storage(data_dir / "db");
+    Validator   validator(storage);
+    Blockchain  bc(storage, validator);
+
+    const KeyPair& root_kp = key_map.at(0);
+    bc.create_identity(root_kp);
+    bc.ensure_path(root_kp.pub, DEFAULT_LEAF, [&](NodeIndex n) -> KeyPair {
+        auto it = key_map.find(n);
+        if (it == key_map.end())
+            throw std::runtime_error("key not found for node " + std::to_string(n));
+        return it->second;
+    });
+
+    std::cout << "Identity created.\n";
+    std::cout << "User ID: " << to_hex(root_kp.pub.bytes) << "\n";
+    std::cout << "Data:    " << fs::absolute(data_dir).string() << "\n";
+    return 0;
+}
+
+static int cmd_identity_show(const fs::path& data_dir) {
+    std::cout << "User ID: " << to_hex(load_user_id(data_dir).bytes) << "\n";
+    std::cout << "Data:    " << fs::absolute(data_dir).string() << "\n";
+    return 0;
+}
+
+static int cmd_branch_init(const fs::path& data_dir, int argc, char** argv) {
+    const auto pos = get_positionals(argc, argv);  // [branch, init, <leaf>]
+    if (pos.size() < 3) {
+        std::cerr << "Usage: bc branch init <leaf_index>\n"
+                     "  leaf_index: decimal or hex (0x...), range 0x7FFFFFFF..0xFFFFFFFE\n";
+        return 1;
+    }
+
+    NodeIndex leaf = 0;
+    try {
+        unsigned long long v = std::stoull(pos[2], nullptr, 0);
+        if (v > 0xFFFF'FFFEu || !is_leaf_node(static_cast<NodeIndex>(v)))
+            throw std::runtime_error("not a leaf");
+        leaf = static_cast<NodeIndex>(v);
+    } catch (...) {
+        std::cerr << "Invalid leaf index: " << pos[2]
+                  << " (must be at depth 31, range 0x7FFFFFFF..0xFFFFFFFE)\n";
+        return 1;
+    }
+
+    if (!fs::exists(key_path(data_dir, 0))) {
+        std::cerr << "Identity not found — run: bc identity create\n";
+        return 1;
+    }
+
+    if (fs::exists(key_path(data_dir, leaf))) {
+        std::cout << "Branch " << leaf << " already initialized.\n";
+        return 0;
+    }
+
+    // Generate keypairs only for nodes that don't have keys yet.
+    const auto path_idxs = path_indices(leaf);
+    std::unordered_map<NodeIndex, KeyPair> new_keys;
+    for (NodeIndex idx : path_idxs) {
+        if (!fs::exists(key_path(data_dir, idx))) {
+            auto kp = Crypto::generate_keypair();
+            save_keypair(data_dir, idx, kp);
+            new_keys[idx] = kp;
+        }
+    }
+
+    LmdbStorage storage(data_dir / "db");
+    Validator   validator(storage);
+    Blockchain  bc(storage, validator);
+    const UserId uid = load_user_id(data_dir);
+
+    bc.ensure_path(uid, leaf, [&](NodeIndex n) -> KeyPair {
+        auto it = new_keys.find(n);
+        if (it != new_keys.end()) return it->second;
+        return load_keypair(data_dir, n);
+    });
+
+    std::cout << "Branch " << leaf << " initialized.\n";
+    return 0;
+}
+
+static int cmd_concept_add(const fs::path& data_dir, int argc, char** argv) {
+    const auto pos = get_positionals(argc, argv);  // [concept, add, <text>]
+    if (pos.size() < 3) {
+        std::cerr << "Usage: bc concept add <text> [--tag TAG...]\n";
+        return 1;
+    }
+    Concept c;
+    c.text = pos[2];
+    c.tags = flag_all(argc, argv, "--tag");
+    return cmd_write(data_dir, parse_leaf_index(argc, argv), c);
+}
+
+static int cmd_concept_link(const fs::path& data_dir, int argc, char** argv) {
+    const auto pos = get_positionals(argc, argv);  // [concept, link, <from>, <to>]
+    if (pos.size() < 4) {
+        std::cerr << "Usage: bc concept link <from_ref> <to_ref> --kind KIND\n";
+        return 1;
+    }
+    ConceptLink cl;
+    cl.from = parse_ref(pos[2]);
+    cl.to   = parse_ref(pos[3]);
+    cl.kind = flag_val(argc, argv, "--kind", "связь");
+    return cmd_write(data_dir, parse_leaf_index(argc, argv), cl);
+}
+
+static int cmd_composite_add(const fs::path& data_dir, int argc, char** argv) {
+    const auto pos = get_positionals(argc, argv);  // [composite, add, <title>]
+    if (pos.size() < 3) {
+        std::cerr << "Usage: bc composite add <title> [--part REF...]\n";
+        return 1;
+    }
+    Composite c;
+    c.title = pos[2];
+    for (const auto& s : flag_all(argc, argv, "--part"))
+        c.parts.push_back(parse_ref(s));
+    return cmd_write(data_dir, parse_leaf_index(argc, argv), c);
+}
+
+static int cmd_copy(const fs::path& data_dir, int argc, char** argv) {
+    const auto pos = get_positionals(argc, argv);  // [copy, <ref>]
+    if (pos.size() < 2) {
+        std::cerr << "Usage: bc copy <chain_hex>/<hash_hex>\n";
+        return 1;
+    }
+    Copy c;
+    c.source = parse_ref(pos[1]);
+    return cmd_write(data_dir, parse_leaf_index(argc, argv), c);
+}
+
+static int cmd_react(const fs::path& data_dir, int argc, char** argv) {
+    const auto pos     = get_positionals(argc, argv);  // [react, <hash>]
+    const auto val_str = flag_val(argc, argv, "--value");
+    if (pos.size() < 2 || val_str.empty()) {
+        std::cerr << "Usage: bc react <hash_hex> --value N [-128..+127]\n"
+                     "               [--chain CHAIN_HEX]  (default: own chain)\n";
+        return 1;
+    }
+    const int val = std::stoi(val_str);
+    if (val < -128 || val > 127) {
+        std::cerr << "--value must be in -128..127\n";
+        return 1;
+    }
+
+    Reaction r;
+    r.value = static_cast<int8_t>(val);
+
+    const auto chain_str = flag_val(argc, argv, "--chain");
+    if (!chain_str.empty()) {
+        if (!from_hex(chain_str, r.target.chain.data(), 32)) {
+            std::cerr << "Invalid --chain hex\n";
+            return 1;
+        }
+    } else {
+        r.target.chain = load_user_id(data_dir).bytes;
+    }
+
+    if (!from_hex(pos[1], r.target.hash.data(), 32)) {
+        std::cerr << "Invalid hash hex\n";
+        return 1;
+    }
+    return cmd_write(data_dir, parse_leaf_index(argc, argv), r);
+}
+
+static int cmd_specialty_add(const fs::path& data_dir, int argc, char** argv) {
+    const auto pos = get_positionals(argc, argv);  // [specialty, add, <name>]
+    if (pos.size() < 3) {
+        std::cerr << "Usage: bc specialty add <name>\n";
+        return 1;
+    }
+    return cmd_write(data_dir, parse_leaf_index(argc, argv), Specialty{ pos[2] });
+}
+
+static int cmd_grade_add(const fs::path& data_dir, int argc, char** argv) {
+    const auto pos = get_positionals(argc, argv);  // [grade, add, <specialty_ref>, <level>]
+    if (pos.size() < 4) {
+        std::cerr << "Usage: bc grade add <specialty_chain/hash> <level 1-6>\n";
+        return 1;
+    }
+    const int level = std::stoi(pos[3]);
+    if (level < 1 || level > 6) {
+        std::cerr << "Level must be 1–6\n";
+        return 1;
+    }
+    Grade g;
+    g.specialty = parse_ref(pos[2]);
+    g.level     = static_cast<uint8_t>(level);
+    return cmd_write(data_dir, parse_leaf_index(argc, argv), g);
+}
+
+static int cmd_work_log(const fs::path& data_dir, int argc, char** argv) {
+    const auto agent_s  = flag_val(argc, argv, "--agent");
+    const auto action_s = flag_val(argc, argv, "--action");
+    const auto hours_s  = flag_val(argc, argv, "--hours");
+    if (agent_s.empty() || action_s.empty() || hours_s.empty()) {
+        std::cerr << "Usage: bc work log\n"
+                     "    --agent  GRADE_CHAIN/HASH\n"
+                     "    --action \"description\"\n"
+                     "    --hours  FLOAT\n"
+                     "   [--start  UNIX_TS]         (default: now)\n"
+                     "   [--input  NAME:QTY:UNIT]   (repeatable)\n"
+                     "   [--output NAME:QTY:UNIT]   (repeatable)\n";
+        return 1;
+    }
+    WorkRecord wr;
+    wr.agent  = parse_ref(agent_s);
+    wr.action = action_s;
+    wr.hours  = std::stod(hours_s);
+    const auto start_s = flag_val(argc, argv, "--start");
+    wr.start_ts = start_s.empty()
+                  ? static_cast<int64_t>(std::time(nullptr))
+                  : static_cast<int64_t>(std::stoll(start_s));
+    for (const auto& s : flag_all(argc, argv, "--input"))  wr.inputs.push_back(parse_rq(s));
+    for (const auto& s : flag_all(argc, argv, "--output")) wr.outputs.push_back(parse_rq(s));
+    return cmd_write(data_dir, parse_leaf_index(argc, argv), wr);
+}
+
+static int cmd_accept(const fs::path& data_dir, int argc, char** argv) {
+    const auto work_s    = flag_val(argc, argv, "--work");
+    const auto quality_s = flag_val(argc, argv, "--quality");
+    const auto raw_s     = flag_val(argc, argv, "--hours-raw");
+    const auto lu_s      = flag_val(argc, argv, "--labor-units");
+    if (work_s.empty() || quality_s.empty() || raw_s.empty() || lu_s.empty()) {
+        std::cerr << "Usage: bc accept\n"
+                     "    --work         WORK_CHAIN/HASH\n"
+                     "    --quality      TEXT\n"
+                     "    --hours-raw    FLOAT\n"
+                     "    --labor-units  FLOAT\n";
+        return 1;
+    }
+    Acceptance a;
+    a.work        = parse_ref(work_s);
+    a.quality     = quality_s;
+    a.hours_raw   = std::stod(raw_s);
+    a.labor_units = std::stod(lu_s);
+    a.timestamp   = static_cast<int64_t>(std::time(nullptr));
+    a.receiver    = load_user_id(data_dir).bytes;
+    return cmd_write(data_dir, parse_leaf_index(argc, argv), a);
+}
+
+// bc merge prepare [--leaf L]
+// Builds and prints your BranchTipInfo as a hex blob — send to your merge partner.
+static int cmd_merge_prepare(const fs::path& data_dir, int argc, char** argv) {
+    const NodeIndex leaf = parse_leaf_index(argc, argv);
+    Context ctx(data_dir, leaf);
+    MergeSession session(ctx.storage, ctx.validator);
+
+    const auto tip   = session.prepare_tip(ctx.user_id, leaf);
+    const auto bytes = Serializer::encode(tip);
+    std::cout << to_hex(bytes.data(), bytes.size()) << "\n";
+    std::cerr << "(send this hex blob to your merge partner)\n";
+    std::cerr << "Next: bc merge create --peer-tip <THEIR_BLOB>\n";
+    return 0;
+}
+
+// bc merge create --peer-tip HEX [--leaf L]
+// Verifies partner's tip, creates own MERGE draft, saves state for finalize.
+// Prints draft_hash to send to partner.
+static int cmd_merge_create(const fs::path& data_dir, int argc, char** argv) {
+    const auto peer_hex = flag_val(argc, argv, "--peer-tip");
+    if (peer_hex.empty()) {
+        std::cerr << "Usage: bc merge create --peer-tip HEX [--leaf L]\n";
+        return 1;
+    }
+
+    const auto peer_cbor    = from_hex_vec(peer_hex);
+    const auto partner_tip  = Serializer::decode_tip(peer_cbor.data(), peer_cbor.size());
+
+    const NodeIndex leaf = parse_leaf_index(argc, argv);
+    Context ctx(data_dir, leaf);
+    MergeSession session(ctx.storage, ctx.validator);
+
+    session.verify_partner_tip(partner_tip);
+
+    const auto now     = static_cast<Timestamp>(std::time(nullptr));
+    const auto pending = session.create_pending(
+        ctx.user_id, leaf, partner_tip, ctx.working_kp, now);
+
+    MergeState state{};
+    state.partner_pubkey    = partner_tip.path.back().working_pubkey;
+    state.draft_block_index = pending.draft.address.block_index;
+    state.peer_tip_cbor     = peer_cbor;
+    save_merge_state(data_dir, leaf, state);
+
+    const auto pid = to_hex(partner_tip.path.front().structural_pubkey.bytes);
+    std::cerr << "Partner verified: " << pid.substr(0, 16) << "...\n";
+    std::cerr << "Draft MERGE block #" << pending.draft.address.block_index << " saved.\n";
+    std::cout << "draft_hash: " << to_hex(pending.draft_hash.bytes) << "\n";
+    std::cerr << "(send draft_hash to partner; they run: bc merge cosign --draft <HASH>)\n";
+    std::cerr << "Next (after receiving partner's co_sig): bc merge finalize --co-sig <SIG>\n";
+    return 0;
+}
+
+// bc merge cosign --draft DRAFT_HASH_HEX [--leaf L]
+// Co-signs the partner's draft hash with own working key. Prints the signature to send back.
+static int cmd_merge_cosign(const fs::path& data_dir, int argc, char** argv) {
+    const auto draft_hex = flag_val(argc, argv, "--draft");
+    if (draft_hex.empty()) {
+        std::cerr << "Usage: bc merge cosign --draft DRAFT_HASH_HEX [--leaf L]\n";
+        return 1;
+    }
+
+    Hash draft_hash{};
+    if (!from_hex(draft_hex, draft_hash.bytes.data(), 32)) {
+        std::cerr << "Invalid --draft hex (expected 64 hex chars)\n";
+        return 1;
+    }
+
+    const NodeIndex leaf = parse_leaf_index(argc, argv);
+    Context ctx(data_dir, leaf);
+    MergeSession session(ctx.storage, ctx.validator);
+
+    const Signature co_sig = session.co_sign(draft_hash, ctx.working_kp);
+    std::cout << "co_signature: " << to_hex(co_sig.bytes) << "\n";
+    std::cerr << "(send co_signature to partner; they run: bc merge finalize --co-sig <SIG>)\n";
+    return 0;
+}
+
+// bc merge finalize --co-sig HEX [--leaf L]
+// Attaches partner's co-signature to own pending MERGE block and completes the merge.
+static int cmd_merge_finalize(const fs::path& data_dir, int argc, char** argv) {
+    const auto cosig_hex = flag_val(argc, argv, "--co-sig");
+    if (cosig_hex.empty()) {
+        std::cerr << "Usage: bc merge finalize --co-sig HEX [--leaf L]\n";
+        return 1;
+    }
+
+    Signature co_sig{};
+    if (!from_hex(cosig_hex, co_sig.bytes.data(), 64)) {
+        std::cerr << "Invalid --co-sig hex (expected 128 hex chars)\n";
+        return 1;
+    }
+
+    const NodeIndex leaf  = parse_leaf_index(argc, argv);
+    const auto state      = load_merge_state(data_dir, leaf);
+    Context ctx(data_dir, leaf);
+
+    const Block draft = ctx.storage.get_block({ctx.user_id, leaf, state.draft_block_index});
+    const PendingMergeBlock pending{draft, Crypto::hash_block(draft)};
+
+    MergeSession session(ctx.storage, ctx.validator);
+    const Block finalized = session.finalize(pending, co_sig, state.partner_pubkey);
+
+    if (!state.peer_tip_cbor.empty()) {
+        const auto partner_tip = Serializer::decode_tip(
+            state.peer_tip_cbor.data(), state.peer_tip_cbor.size());
+        session.import_partner_data(partner_tip);
+    }
+
+    fs::remove(merge_state_path(data_dir, leaf));
+
+    const Hash merge_hash = Crypto::hash_block(finalized);
+    std::cout << "merge block #" << finalized.address.block_index
+              << "  hash: " << to_hex(merge_hash.bytes) << "\n";
+    std::cerr << "Merge complete. Co-signature stored as seal.\n";
+    std::cerr << "Seals: bc seal list " << to_hex(merge_hash.bytes) << "\n";
+    return 0;
+}
+
+// ── Seal commands ─────────────────────────────────────────────────────────────
+
+// bc seal add BLOCK_HASH_HEX [--leaf L]
+// bc seal add --mode open --idx BLOCK_IDX [--leaf L] [--user UID_HEX]
+static int cmd_seal_add(const fs::path& data_dir, int argc, char** argv) {
+    const bool open_mode = (flag_val(argc, argv, "--mode") == "open");
+    const NodeIndex leaf  = parse_leaf_index(argc, argv);
+    Context ctx(data_dir, leaf);
+    SealManager sm(ctx.storage);
+
+    Seal seal;
+    if (open_mode) {
+        const auto idx_s = flag_val(argc, argv, "--idx");
+        if (idx_s.empty()) {
+            std::cerr << "Usage: bc seal add --mode open --idx BLOCK_IDX [--leaf L] [--user UID_HEX]\n";
+            return 1;
+        }
+        BlockIndex block_idx;
+        try { block_idx = static_cast<BlockIndex>(std::stoul(idx_s)); }
+        catch (...) { std::cerr << "Invalid --idx value\n"; return 1; }
+
+        const auto user_s = flag_val(argc, argv, "--user");
+        UserId target_user = ctx.user_id;
+        if (!user_s.empty() && !from_hex(user_s, target_user.bytes.data(), 32)) {
+            std::cerr << "Invalid --user hex\n";
+            return 1;
+        }
+
+        BlockAddress addr{target_user, leaf, block_idx};
+        const Block block = (target_user == ctx.user_id)
+            ? ctx.storage.get_block(addr)
+            : ctx.storage.get_external_block(addr);
+        seal = sm.create_open_seal(block, ctx.working_kp);
+    } else {
+        const auto pos = get_positionals(argc, argv);  // [seal, add, <hash>]
+        if (pos.size() < 3) {
+            std::cerr << "Usage: bc seal add BLOCK_HASH_HEX [--leaf L]\n"
+                         "       bc seal add --mode open --idx N [--leaf L] [--user UID]\n";
+            return 1;
+        }
+        Hash block_hash{};
+        if (!from_hex(pos[2], block_hash.bytes.data(), 32)) {
+            std::cerr << "Invalid block hash hex (expected 64 hex chars)\n";
+            return 1;
+        }
+        seal = sm.create_seal(block_hash, ctx.working_kp, SealMode::BLIND);
+    }
+
+    std::cout << "sealed:  " << to_hex(seal.block_hash.bytes) << "\n"
+              << "signer:  " << to_hex(seal.signer_id.bytes)  << "\n"
+              << "mode:    " << (seal.mode == SealMode::BLIND ? "BLIND" : "OPEN") << "\n";
+    return 0;
+}
+
+// bc seal list BLOCK_HASH_HEX
+static int cmd_seal_list(const fs::path& data_dir, int argc, char** argv) {
+    const auto pos = get_positionals(argc, argv);  // [seal, list, <hash>]
+    if (pos.size() < 3) {
+        std::cerr << "Usage: bc seal list BLOCK_HASH_HEX\n";
+        return 1;
+    }
+    Hash block_hash{};
+    if (!from_hex(pos[2], block_hash.bytes.data(), 32)) {
+        std::cerr << "Invalid block hash hex (expected 64 hex chars)\n";
+        return 1;
+    }
+
+    LmdbStorage storage(data_dir / "db");
+    SealManager  sm(storage);
+    const auto   seals = sm.get_seals(block_hash);
+
+    if (seals.empty()) {
+        std::cout << "(no seals for this block)\n";
+        return 0;
+    }
+
+    std::cout << seals.size() << " seal(s) for " << short_hex(block_hash.bytes) << ":\n\n";
+    for (size_t i = 0; i < seals.size(); ++i) {
+        const auto& s = seals[i];
+        std::cout << "#" << i << "\n"
+                  << "  signer: " << to_hex(s.signer_id.bytes) << "\n"
+                  << "  mode:   " << (s.mode == SealMode::BLIND ? "BLIND" : "OPEN") << "\n"
+                  << "  sig:    " << to_hex(s.signature.bytes) << "\n\n";
+    }
+    return 0;
+}
+
+static int cmd_list(const fs::path& data_dir, int argc, char** argv) {
+    const NodeIndex leaf = parse_leaf_index(argc, argv);
+    Context ctx(data_dir, leaf);
+
+    std::vector<Block> blocks;
+    try {
+        blocks = ctx.bc.get_branch(ctx.user_id, leaf);
+    } catch (const BlockchainError&) {
+        // branch may be empty
+    }
+
+    if (blocks.empty()) {
+        std::ostringstream hint;
+        hint << "bc concept add \"text\"";
+        if (leaf != DEFAULT_LEAF) hint << " --leaf " << leaf;
+        std::cout << "(no records yet — add one with: " << hint.str() << ")\n";
+        return 0;
+    }
+
+    for (const auto& block : blocks) {
+        const auto hash     = Crypto::hash_block(block);
+        const auto hash_str = to_hex(hash.bytes);
+
+        if (block.type != BlockType::DATA) {
+            std::cout << "#" << block.address.block_index
+                      << "  [non-data block type=" << static_cast<int>(block.type) << "]"
+                      << "  hash:" << hash_str << "\n";
+            continue;
+        }
+
+        std::string summary;
+        try {
+            const auto rec = Codec::decode(block.payload.data(), block.payload.size());
+            summary = record_summary(rec);
+        } catch (const CodecError& e) {
+            summary = "[unknown payload: " + std::string(e.what()) + "]";
+        }
+
+        std::cout << "#" << block.address.block_index
+                  << "  " << summary
+                  << "  hash:" << hash_str << "\n";
+    }
+    return 0;
+}
+
+// ── Usage ─────────────────────────────────────────────────────────────────────
+
+static void print_usage() {
+    std::cerr <<
+R"(Usage: bc [--data-dir PATH] <command> [--leaf INDEX]
+
+Identity:
+  identity create                  Generate keys and create default branch
+  identity show                    Show your User ID
+
+Branches:
+  branch init <leaf_index>         Init a new branch (decimal or 0x hex)
+
+Knowledge graph:
+  concept add <text>               Add an idea
+              [--tag TAG...]
+  concept link <from_ref> <to_ref> Link two ideas
+               --kind KIND
+  composite add <title>            Group ideas
+               [--part REF...]
+  copy <chain_hex>/<hash_hex>      Copy a record from another chain
+  react <hash_hex>                 React to a record (-128..+127)
+        --value N
+        [--chain CHAIN_HEX]        (default: own chain)
+
+Labor:
+  specialty add <name>             Add a specialty
+  grade add <spec_ref> <level>     Add a grade (level 1-6)
+  work log                         Log a work event
+    --agent  GRADE_REF
+    --action "description"
+    --hours  FLOAT
+    [--start UNIX_TS]
+    [--input  NAME:QTY:UNIT ...]   (repeatable)
+    [--output NAME:QTY:UNIT ...]   (repeatable)
+  accept                           Accept work → creates labor-hours
+    --work        WORK_REF
+    --quality     TEXT
+    --hours-raw   FLOAT
+    --labor-units FLOAT
+
+Merge (§6.4 bilateral two-round protocol):
+  merge prepare                    Step 1: print own BranchTipInfo blob (send to partner)
+  merge create --peer-tip HEX      Step 2: verify partner tip, create draft, print draft_hash
+  merge cosign --draft HASH        Step 3: co-sign partner's draft_hash, print co_signature
+  merge finalize --co-sig HEX      Step 4: attach partner co_sig, complete merge block
+
+Seals (§7):
+  seal add BLOCK_HASH_HEX          Create a BLIND seal on a block hash
+  seal add --mode open             Create an OPEN seal (loads block from storage)
+           --idx BLOCK_IDX
+           [--user UID_HEX]
+  seal list BLOCK_HASH_HEX         List all seals for a block
+
+Other:
+  list                             List all records in a branch
+
+--leaf INDEX  Target branch leaf index (decimal or 0x hex).
+              Default: 0x7FFFFFFF. Valid range: 0x7FFFFFFF..0xFFFFFFFE.
+              Run 'branch init <index>' before first use of a new branch.
+
+REF format: <chain_id_64hex>/<block_hash_64hex>
+Default --data-dir: ~/.blockchain
+)";
+}
+
+// ── main ──────────────────────────────────────────────────────────────────────
+
+int main(int argc, char** argv) {
+    if (argc < 2) { print_usage(); return 1; }
+
+    const auto data_dir_s = flag_val(argc, argv, "--data-dir");
+    fs::path data_dir;
+    if (!data_dir_s.empty()) {
+        data_dir = data_dir_s;
+    } else {
+        const char* home = std::getenv("HOME");
+        data_dir = home ? fs::path(home) / ".blockchain" : fs::path(".blockchain");
+    }
+
+    const auto pos = get_positionals(argc, argv);
+    if (pos.empty()) { print_usage(); return 1; }
+    const auto& cmd    = pos[0];
+    const auto  subcmd = pos.size() > 1 ? pos[1] : std::string{};
+
+    try {
+        if      (cmd == "identity"  && subcmd == "create")  return cmd_identity_create(data_dir);
+        else if (cmd == "identity"  && subcmd == "show")    return cmd_identity_show(data_dir);
+        else if (cmd == "concept"   && subcmd == "add")     return cmd_concept_add(data_dir, argc, argv);
+        else if (cmd == "concept"   && subcmd == "link")    return cmd_concept_link(data_dir, argc, argv);
+        else if (cmd == "composite" && subcmd == "add")     return cmd_composite_add(data_dir, argc, argv);
+        else if (cmd == "copy")                             return cmd_copy(data_dir, argc, argv);
+        else if (cmd == "react")                            return cmd_react(data_dir, argc, argv);
+        else if (cmd == "specialty" && subcmd == "add")     return cmd_specialty_add(data_dir, argc, argv);
+        else if (cmd == "grade"     && subcmd == "add")     return cmd_grade_add(data_dir, argc, argv);
+        else if (cmd == "work"      && subcmd == "log")     return cmd_work_log(data_dir, argc, argv);
+        else if (cmd == "accept")                           return cmd_accept(data_dir, argc, argv);
+        else if (cmd == "branch"    && subcmd == "init")    return cmd_branch_init(data_dir, argc, argv);
+        else if (cmd == "list")                             return cmd_list(data_dir, argc, argv);
+        else if (cmd == "merge"     && subcmd == "prepare") return cmd_merge_prepare(data_dir, argc, argv);
+        else if (cmd == "merge"     && subcmd == "create")  return cmd_merge_create(data_dir, argc, argv);
+        else if (cmd == "merge"     && subcmd == "cosign")  return cmd_merge_cosign(data_dir, argc, argv);
+        else if (cmd == "merge"     && subcmd == "finalize")return cmd_merge_finalize(data_dir, argc, argv);
+        else if (cmd == "seal"      && subcmd == "add")     return cmd_seal_add(data_dir, argc, argv);
+        else if (cmd == "seal"      && subcmd == "list")    return cmd_seal_list(data_dir, argc, argv);
+        else {
+            std::cerr << "Unknown command: " << cmd;
+            if (!subcmd.empty()) std::cerr << " " << subcmd;
+            std::cerr << "\n\n";
+            print_usage();
+            return 1;
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "Error: " << e.what() << "\n";
+        return 1;
+    }
+}

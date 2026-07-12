@@ -1,0 +1,136 @@
+#include "blockchain/types.h"
+#include <gtest/gtest.h>
+
+using namespace blockchain;
+
+TEST(Hash, ZeroIsAllZeros) {
+    auto h = Hash::zero();
+    for (auto b : h.bytes) {
+        EXPECT_EQ(b, 0);
+    }
+}
+
+TEST(Hash, Equality) {
+    Hash a, b;
+    a.bytes[0] = 1;
+    EXPECT_NE(a, b);
+    b.bytes[0] = 1;
+    EXPECT_EQ(a, b);
+}
+
+TEST(Signature, NullIsAllZeros) {
+    auto s = Signature::null();
+    for (auto b : s.bytes) {
+        EXPECT_EQ(b, 0);
+    }
+}
+
+TEST(NodeDepth, Root) {
+    EXPECT_EQ(node_depth(0), 0u);
+}
+
+TEST(NodeDepth, Level1) {
+    EXPECT_EQ(node_depth(1), 1u);
+    EXPECT_EQ(node_depth(2), 1u);
+}
+
+TEST(NodeDepth, Level2) {
+    EXPECT_EQ(node_depth(3), 2u);
+    EXPECT_EQ(node_depth(4), 2u);
+    EXPECT_EQ(node_depth(5), 2u);
+    EXPECT_EQ(node_depth(6), 2u);
+}
+
+TEST(NodeDepth, MaxUint32) {
+    // 2^32 - 1 is at depth 32 (not a leaf; leaves are at depth 31)
+    EXPECT_EQ(node_depth(0xFFFFFFFFu), 32u);
+    // 2^31 - 1 is the first (leftmost) leaf at depth 31
+    EXPECT_EQ(node_depth(0x7FFFFFFFu), 31u);
+}
+
+TEST(IsLeafNode, Leaf) {
+    EXPECT_TRUE(is_leaf_node(0x7FFFFFFFu));  // leftmost depth-31 leaf
+    EXPECT_TRUE(is_leaf_node(0xFFFFFFFEu));  // rightmost depth-31 leaf
+}
+
+TEST(IsLeafNode, NonLeaf) {
+    EXPECT_FALSE(is_leaf_node(0));
+    EXPECT_FALSE(is_leaf_node(1));
+    EXPECT_FALSE(is_leaf_node(0xFFFFFFFFu));  // depth 32, beyond leaves
+}
+
+TEST(IsValidNode, AnyNodeUpToDepth31) {
+    EXPECT_TRUE(is_valid_node(0));            // root carries a branch too
+    EXPECT_TRUE(is_valid_node(5));
+    EXPECT_TRUE(is_valid_node(0xFFFFFFFEu));
+    EXPECT_FALSE(is_valid_node(0xFFFFFFFFu)); // depth 32
+}
+
+// Key priority follows the tree (§4.4): only a strict ancestor may revoke.
+TEST(IsStrictAncestor, WalksTheRootPath) {
+    // Path of node 11: 0 → 2 → 5 → 11.
+    EXPECT_TRUE(is_strict_ancestor(0, 11));
+    EXPECT_TRUE(is_strict_ancestor(2, 11));
+    EXPECT_TRUE(is_strict_ancestor(5, 11));
+
+    EXPECT_FALSE(is_strict_ancestor(11, 11));  // not strict
+    EXPECT_FALSE(is_strict_ancestor(11, 5));   // descendant cannot revoke ancestor
+    EXPECT_FALSE(is_strict_ancestor(6, 11));   // sibling subtree
+    EXPECT_FALSE(is_strict_ancestor(1, 11));   // uncle
+    EXPECT_FALSE(is_strict_ancestor(0, 0));    // root has no ancestor
+
+    // Root is an ancestor of every other node, including the deepest leaf.
+    EXPECT_TRUE(is_strict_ancestor(0, 0xFFFFFFFEu));
+    EXPECT_TRUE(is_strict_ancestor(0x3FFFFFFFu, 0x7FFFFFFFu));  // parent of a leaf
+}
+
+TEST(PathIndices, Root) {
+    auto p = path_indices(0);
+    ASSERT_EQ(p.size(), 1u);
+    EXPECT_EQ(p[0], 0u);
+}
+
+TEST(PathIndices, Level1Left) {
+    auto p = path_indices(1);
+    ASSERT_EQ(p.size(), 2u);
+    EXPECT_EQ(p[0], 0u);
+    EXPECT_EQ(p[1], 1u);
+}
+
+TEST(PathIndices, Level2) {
+    // node 3 is left child of node 1, which is left child of root 0
+    auto p = path_indices(3);
+    ASSERT_EQ(p.size(), 3u);
+    EXPECT_EQ(p[0], 0u);
+    EXPECT_EQ(p[1], 1u);
+    EXPECT_EQ(p[2], 3u);
+}
+
+TEST(PathIndices, Level2Right) {
+    // node 5 is left child of node 2 (right child of root)
+    auto p = path_indices(5);
+    ASSERT_EQ(p.size(), 3u);
+    EXPECT_EQ(p[0], 0u);
+    EXPECT_EQ(p[1], 2u);
+    EXPECT_EQ(p[2], 5u);
+}
+
+TEST(NodeStruct, IsLeftChild) {
+    Node n;
+    n.index = 1;
+    EXPECT_TRUE(n.is_left_child());
+    n.index = 2;
+    EXPECT_FALSE(n.is_left_child());
+    n.index = 3;
+    EXPECT_TRUE(n.is_left_child());
+    n.index = 4;
+    EXPECT_FALSE(n.is_left_child());
+}
+
+TEST(NodeStruct, ParentIndex) {
+    Node n;
+    n.index = 3;
+    EXPECT_EQ(n.parent_index(), 1u);
+    n.index = 1;
+    EXPECT_EQ(n.parent_index(), 0u);
+}

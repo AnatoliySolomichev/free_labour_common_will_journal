@@ -1,0 +1,470 @@
+<style>
+  :root{
+    --plane:#f4f4f1; --surface:#fcfcfb; --surface-2:#f8f8f5;
+    --ink:#141310; --ink-2:#55534d; --muted:#8c897f;
+    --grid:#e4e2da; --rule:#d9d7cd; --hair:rgba(20,19,16,.10);
+    --accent:#3a4a86;            /* fountain-pen indigo, structure only */
+    --accent-soft:#eceef7;
+    --good:#0a7f2e; --good-fill:#0ca30c; --bad:#c1372f; --bad-fill:#d03b3b;
+    --warn:#b07400;
+    /* categorical series (dataviz reference palette, slots 1–5, light) */
+    --s0:#2a78d6; --s1:#1baf7a; --s2:#eda100; --s3:#008300; --s4:#4a3aa7;
+    --mono:ui-monospace,"SF Mono","Cascadia Mono","JetBrains Mono",Menlo,Consolas,monospace;
+    --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  }
+  @media (prefers-color-scheme:dark){
+    :root{
+      --plane:#0d0d0b; --surface:#171714; --surface-2:#1e1e1a;
+      --ink:#f3f2ea; --ink-2:#b9b7ac; --muted:#8c897f;
+      --grid:#2a2a26; --rule:#302f2a; --hair:rgba(243,242,234,.10);
+      --accent:#93a0d8; --accent-soft:#20233a;
+      --good:#3fbf5f; --good-fill:#0ca30c; --bad:#e26a62; --bad-fill:#d03b3b;
+      --warn:#e0a63a;
+      --s0:#3987e5; --s1:#199e70; --s2:#c98500; --s3:#1aa11a; --s4:#9085e9;
+    }
+  }
+  :root[data-theme="light"]{
+    --plane:#f4f4f1; --surface:#fcfcfb; --surface-2:#f8f8f5; --ink:#141310; --ink-2:#55534d;
+    --muted:#8c897f; --grid:#e4e2da; --rule:#d9d7cd; --hair:rgba(20,19,16,.10);
+    --accent:#3a4a86; --accent-soft:#eceef7; --good:#0a7f2e; --bad:#c1372f; --warn:#b07400;
+    --s0:#2a78d6; --s1:#1baf7a; --s2:#eda100; --s3:#008300; --s4:#4a3aa7;
+  }
+  :root[data-theme="dark"]{
+    --plane:#0d0d0b; --surface:#171714; --surface-2:#1e1e1a; --ink:#f3f2ea; --ink-2:#b9b7ac;
+    --muted:#8c897f; --grid:#2a2a26; --rule:#302f2a; --hair:rgba(243,242,234,.10);
+    --accent:#93a0d8; --accent-soft:#20233a; --good:#3fbf5f; --bad:#e26a62; --warn:#e0a63a;
+    --s0:#3987e5; --s1:#199e70; --s2:#c98500; --s3:#1aa11a; --s4:#9085e9;
+  }
+
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--plane);color:var(--ink);font-family:var(--sans);
+    line-height:1.55;-webkit-font-smoothing:antialiased}
+  .doc{max-width:1060px;margin:0 auto;padding:clamp(20px,4vw,56px) clamp(16px,4vw,40px) 72px}
+  .eyebrow{font-family:var(--mono);font-size:11px;letter-spacing:.16em;text-transform:uppercase;
+    color:var(--accent);font-weight:600}
+  h1{font-size:clamp(28px,5vw,46px);line-height:1.05;letter-spacing:-.02em;margin:.5rem 0 0;
+    text-wrap:balance;font-weight:680}
+  .thesis{font-size:clamp(16px,2.2vw,20px);color:var(--ink-2);max-width:64ch;margin:.9rem 0 0;text-wrap:pretty}
+  .meta{font-family:var(--mono);font-size:12px;color:var(--muted);margin-top:1.1rem;
+    display:flex;flex-wrap:wrap;gap:.4rem 1.2rem}
+  .meta b{color:var(--ink-2);font-weight:600}
+
+  section{margin-top:clamp(38px,6vw,60px)}
+  .sec-head{display:flex;align-items:baseline;gap:.8rem;border-top:1px solid var(--rule);
+    padding-top:14px;margin-bottom:22px}
+  .sec-num{font-family:var(--mono);font-size:12px;color:var(--muted)}
+  h2{font-size:clamp(19px,2.6vw,24px);margin:0;letter-spacing:-.01em;font-weight:640}
+  .sec-sub{color:var(--ink-2);font-size:14px;margin:.3rem 0 0;max-width:70ch}
+
+  /* stat tiles */
+  .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(168px,1fr));gap:12px;margin-top:28px}
+  .tile{background:var(--surface);border:1px solid var(--hair);border-radius:12px;padding:16px 16px 15px}
+  .tile .k{font-family:var(--mono);font-size:10.5px;letter-spacing:.09em;text-transform:uppercase;color:var(--muted)}
+  .tile .v{font-size:26px;font-weight:680;letter-spacing:-.02em;margin-top:7px;font-variant-numeric:tabular-nums}
+  .tile .v small{font-size:14px;font-weight:600;color:var(--ink-2)}
+  .tile .d{font-size:12.5px;color:var(--ink-2);margin-top:3px}
+  .tile.accent{background:var(--accent-soft);border-color:transparent}
+
+  .card{background:var(--surface);border:1px solid var(--hair);border-radius:14px;padding:clamp(16px,3vw,24px)}
+
+  /* chart */
+  .chart-wrap{position:relative}
+  .legend{display:flex;flex-wrap:wrap;gap:.5rem 1.1rem;margin:2px 0 16px;font-size:13px}
+  .legend span{display:inline-flex;align-items:center;gap:.45rem;color:var(--ink-2);font-weight:500}
+  .legend i{width:22px;height:3px;border-radius:2px;display:inline-block}
+  svg{display:block;width:100%;height:auto;overflow:visible}
+  .axis{fill:var(--muted);font-family:var(--mono);font-size:10px}
+  .axis-title{fill:var(--muted);font-family:var(--mono);font-size:10px;letter-spacing:.06em}
+  .gl{stroke:var(--grid);stroke-width:1}
+  .baseline{stroke:var(--rule);stroke-width:1.2}
+  .refline{stroke:var(--muted);stroke-width:1;stroke-dasharray:3 4;opacity:.7}
+  .lp{fill:none;stroke-width:2.1;stroke-linejoin:round;stroke-linecap:round}
+  .end-label{font-family:var(--mono);font-size:10.5px;font-weight:600}
+  .promo{stroke:var(--warn);stroke-width:1;stroke-dasharray:2 3;opacity:.8}
+  .promo-t{fill:var(--warn);font-family:var(--mono);font-size:9.5px}
+  .tip{position:absolute;pointer-events:none;background:var(--surface);border:1px solid var(--hair);
+    border-radius:9px;padding:9px 11px;font-size:12px;box-shadow:0 6px 22px rgba(0,0,0,.16);
+    opacity:0;transition:opacity .1s;min-width:150px;z-index:5}
+  .tip h4{margin:0 0 6px;font-family:var(--mono);font-size:11px;color:var(--muted);font-weight:600}
+  .tip .row{display:flex;justify-content:space-between;gap:14px;font-variant-numeric:tabular-nums}
+  .tip .row b{font-weight:600}
+  .cursor{stroke:var(--ink-2);stroke-width:1;opacity:0}
+  .dot{opacity:0}
+
+  details.tbl{margin-top:14px;border-top:1px solid var(--rule);padding-top:10px}
+  details.tbl summary{font-family:var(--mono);font-size:12px;color:var(--accent);cursor:pointer}
+  table{border-collapse:collapse;width:100%;margin-top:12px;font-size:12.5px;font-variant-numeric:tabular-nums}
+  th,td{text-align:right;padding:5px 8px;border-bottom:1px solid var(--grid)}
+  th:first-child,td:first-child{text-align:left}
+  thead th{font-family:var(--mono);font-size:10.5px;color:var(--muted);font-weight:600;text-transform:uppercase;letter-spacing:.05em}
+
+  /* ledger */
+  .ledger{display:flex;flex-direction:column;gap:2px;margin-top:6px}
+  .lrow{display:grid;grid-template-columns:150px 1fr 96px;align-items:center;gap:14px;padding:11px 4px;
+    border-bottom:1px solid var(--grid)}
+  .lrow:last-child{border-bottom:0}
+  .who{display:flex;flex-direction:column;gap:1px}
+  .who b{font-weight:620;font-size:14.5px}
+  .who span{font-family:var(--mono);font-size:11px;color:var(--muted)}
+  .bar{position:relative;height:26px;display:flex;align-items:center}
+  .bar .mid{position:absolute;left:50%;top:-3px;bottom:-3px;width:1px;background:var(--rule)}
+  .seg{position:absolute;height:15px;border-radius:4px}
+  .seg.debt{right:50%;background:var(--bad-fill)}
+  .seg.held{left:50%;background:var(--good-fill)}
+  .lrow .num{text-align:right;font-variant-numeric:tabular-nums;font-size:13px}
+  .lrow .num .dv{color:var(--bad);font-weight:600}
+  .lrow .num .hv{color:var(--good);font-weight:600}
+  .bar-key{display:flex;gap:1.4rem;font-size:12px;color:var(--ink-2);margin:4px 2px 0;font-family:var(--mono)}
+  .bar-key i{display:inline-block;width:10px;height:10px;border-radius:3px;vertical-align:-1px;margin-right:5px}
+
+  .invariant{margin-top:18px;background:var(--surface-2);border:1px solid var(--hair);border-left:3px solid var(--good);
+    border-radius:10px;padding:15px 18px;display:flex;flex-wrap:wrap;align-items:center;gap:.5rem 1rem;font-size:14.5px}
+  .invariant .eq{font-family:var(--mono);font-variant-numeric:tabular-nums}
+  .invariant .ok{color:var(--good);font-weight:700}
+
+  /* funding + pledges */
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+  @media(max-width:720px){.grid2{grid-template-columns:1fr}.lrow{grid-template-columns:120px 1fr 80px}}
+  .idea{font-size:15px;font-weight:600;margin:0 0 2px}
+  .idea-sub{font-family:var(--mono);font-size:12px;color:var(--muted)}
+  .pledges{display:flex;flex-direction:column;gap:8px;margin-top:14px}
+  .pl{display:flex;align-items:center;gap:10px;font-size:13.5px}
+  .pl .amt{font-family:var(--mono);font-variant-numeric:tabular-nums;width:52px;text-align:right}
+  .pl .nm{flex:1}
+  .chip{font-family:var(--mono);font-size:10.5px;letter-spacing:.04em;padding:2px 9px;border-radius:20px;font-weight:600}
+  .chip.ok{background:color-mix(in srgb,var(--good) 16%,transparent);color:var(--good)}
+  .chip.rev{background:color-mix(in srgb,var(--muted) 20%,transparent);color:var(--ink-2)}
+  .chip.exp{background:color-mix(in srgb,var(--warn) 18%,transparent);color:var(--warn)}
+  .fund-stats{display:flex;gap:1.6rem;flex-wrap:wrap;margin-top:16px;font-size:13px;color:var(--ink-2)}
+  .fund-stats b{font-size:19px;color:var(--ink);font-weight:680;font-variant-numeric:tabular-nums;display:block}
+
+  /* trust graph */
+  .graphcard text{font-family:var(--mono)}
+  .node circle{fill:var(--surface);stroke:var(--accent);stroke-width:2}
+  .node .nm{fill:var(--ink);font-size:12px;font-weight:600;text-anchor:middle}
+  .node .sp{fill:var(--muted);font-size:9.5px;text-anchor:middle}
+  .edge{stroke:var(--accent);stroke-width:2;opacity:.55}
+  .edge-t{fill:var(--muted);font-size:9px;text-anchor:middle}
+
+  .delta-list{display:flex;flex-direction:column;gap:0;margin-top:6px}
+  .drow{display:grid;grid-template-columns:150px 1fr 74px;gap:14px;align-items:center;padding:9px 2px;border-bottom:1px solid var(--grid)}
+  .drow:last-child{border-bottom:0}
+  .drow .nm b{font-weight:600}.drow .nm span{font-family:var(--mono);font-size:11px;color:var(--muted);margin-left:6px}
+  .dbar{height:10px;position:relative;background:var(--surface-2);border-radius:5px}
+  .dbar .mid{position:absolute;left:50%;top:-3px;bottom:-3px;width:1px;background:var(--rule)}
+  .dbar .f{position:absolute;height:10px;border-radius:5px;top:0}
+  .drow .pct{text-align:right;font-family:var(--mono);font-variant-numeric:tabular-nums;font-weight:600;font-size:13px}
+  .up{color:var(--good)}.dn{color:var(--bad)}.flat{color:var(--muted)}
+
+  .note{font-size:13px;color:var(--ink-2);background:var(--surface-2);border:1px solid var(--hair);
+    border-radius:12px;padding:16px 18px;margin-top:16px}
+  .note code{font-family:var(--mono);font-size:12px;background:var(--accent-soft);padding:1px 6px;border-radius:5px;color:var(--accent)}
+  .epi{display:flex;gap:16px;align-items:flex-start;flex-wrap:wrap}
+  .epi .big{font-family:var(--mono);font-variant-numeric:tabular-nums}
+  footer{margin-top:56px;border-top:1px solid var(--rule);padding-top:18px;font-size:12.5px;color:var(--muted);font-family:var(--mono)}
+  footer a,.lnk{color:var(--accent)}
+  @media (prefers-reduced-motion:no-preference){
+    .lp{stroke-dasharray:var(--len);stroke-dashoffset:var(--len);animation:draw 1.1s ease forwards}
+    @keyframes draw{to{stroke-dashoffset:0}}
+  }
+</style>
+
+<div class="doc">
+  <div class="eyebrow">Симуляция · блокчейн трудо-часов</div>
+  <h1>Месяц из жизни экономики труда</h1>
+  <p class="thesis">Пять человек разных специальностей прожили тридцать дней: производили продукцию,
+    обменивали её на эквивалент затраченных <b>трудо-часов</b>, эмитировали и погашали именной взаимный
+    кредит — без единого центра и первичной эмиссии. Прогон настоящих бинарников проекта
+    (<span style="font-family:var(--mono)">bc</span> + <span style="font-family:var(--mono)">aggregator_server</span>);
+    каждая цифра ниже перепроверяема против цепей.</p>
+  <div class="meta">
+    <span><b>30</b> дней · старт 2026-01-01</span>
+    <span><b>5</b> цепей-участников</span>
+    <span><b>88</b> заверенных сделок</span>
+    <span><b>294</b> блока в сети</span>
+    <span>время сделок — <b>libfaketime</b>, ставки — <b>реальный</b> build_daily_rates</span>
+  </div>
+
+  <div class="tiles">
+    <div class="tile"><div class="k">Произведено труда</div><div class="v">265 <small>ч</small></div><div class="d">88 сделок, 5 специальностей</div></div>
+    <div class="tile accent"><div class="k">Взаимный кредит в обороте</div><div class="v">70.9 <small>ч</small></div><div class="d">Σ долгов = Σ требований ✔</div></div>
+    <div class="tile"><div class="k">Эмитировано / погашено</div><div class="v">133 <small>/ 62 ч</small></div><div class="d">часы гасятся встречным трудом</div></div>
+    <div class="tile"><div class="k">Ставки труда</div><div class="v">−28…+24<small>%</small></div><div class="d">сформированы рынком, не назначены</div></div>
+    <div class="tile"><div class="k">Заверение истории</div><div class="v">4 <small>merge · 23 пломбы</small></div><div class="d">идентичность через труд</div></div>
+  </div>
+
+  <!-- §1 RATES -->
+  <section>
+    <div class="sec-head"><span class="sec-num">§1</span>
+      <div><h2>Ставки труда сложились сами</h2>
+      <p class="sec-sub">Ставка дня (стч/час) для каждой пары «специальность × разряд» — усреднение вчерашних
+      заверенных сделок со сглаживанием. Никто её не назначает; личный коэффициент <em>k</em> каждого продавца
+      двигает её по всей сети. Дефицитная экспертиза дорожает, конкурентный стейпл — дешевеет.</p></div>
+    </div>
+    <div class="card chart-wrap">
+      <div class="legend" id="legend"></div>
+      <svg id="chart" viewBox="0 0 760 340" role="img" aria-label="Эволюция ставок труда по дням"></svg>
+      <div class="tip" id="tip"></div>
+      <details class="tbl"><summary>Таблица: ставка на конец месяца</summary>
+        <table><thead><tr><th>Специальность</th><th>Старт</th><th>Финал</th><th>Δ</th><th>Часов·сделок</th></tr></thead>
+        <tbody id="ratetbl"></tbody></table>
+      </details>
+    </div>
+  </section>
+
+  <!-- §2 MUTUAL CREDIT -->
+  <section>
+    <div class="sec-head"><span class="sec-num">§2</span>
+      <div><h2>Именной взаимный кредит</h2>
+      <p class="sec-sub">Часы рождаются парой «долг ↔ требование» в момент оплаты: плательщик уходит в минус
+      по своей именной бумаге, получатель держит её. Бумага, вернувшаяся к эмитенту оплатой его труда,
+      аннигилирует с долгом. Слева — долг цепи, справа — чужая бумага у неё на руках.</p></div>
+    </div>
+    <div class="card">
+      <div class="bar-key"><span><i style="background:var(--bad-fill)"></i>долг в обороте</span><span><i style="background:var(--good-fill)"></i>держит чужой бумаги</span></div>
+      <div class="ledger" id="ledger"></div>
+      <div class="invariant">
+        <span class="ok">✔ Инвариант сходится.</span>
+        <span class="eq">Σ&nbsp;эмитировано − Σ&nbsp;погашено = <b>70.89&nbsp;ч</b></span>
+        <span style="color:var(--muted)">≡</span>
+        <span class="eq">Σ&nbsp;бумаги на руках = <b>70.89&nbsp;ч</b></span>
+        <span style="flex-basis:100%;color:var(--ink-2);font-size:13px">Глобально сумма всех требований равна сумме всех долгов — проверяется аналитически. Первичной эмиссии и эмитента-центра нет: система стартовала со всеобщего нуля.</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- §3 FUNDING + TRUST -->
+  <section>
+    <div class="sec-head"><span class="sec-num">§3</span>
+      <div><h2>Общая идея и граф доверия</h2>
+      <p class="sec-sub">Приоритет идее задаёт объём обещанного труда (pledge), а не голосование.
+      Слияния цепей (merge) сплетают взаимно заверенную историю — ту самую «идентичность через накопленную ценность».</p></div>
+    </div>
+    <div class="grid2">
+      <div class="card">
+        <p class="idea">«Построить общую мельницу»</p>
+        <p class="idea-sub">инфраструктура · автор: Дарья</p>
+        <div class="fund-stats">
+          <span><b>35 ч</b>труда погашено</span>
+          <span><b>4</b>спонсора</span>
+          <span><b>70</b>реакций</span>
+          <span><b>1</b>копия</span>
+        </div>
+        <div class="pledges" id="pledges"></div>
+      </div>
+      <div class="card graphcard">
+        <div style="font-family:var(--mono);font-size:12px;color:var(--muted);margin-bottom:6px">4 слияния цепей за месяц</div>
+        <svg id="graph" viewBox="0 0 460 210" role="img" aria-label="Граф слияний цепей"></svg>
+        <div style="font-size:12.5px;color:var(--ink-2);margin-top:4px">Каждое ребро — двусторонний со-подписанный merge-блок. Discovery ранжирует будущих партнёров по этому графу и объёму торговли.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- §4 rate deltas -->
+  <section>
+    <div class="sec-head"><span class="sec-num">§4</span>
+      <div><h2>Кто подорожал, кто подешевел</h2>
+      <p class="sec-sub">Итог межпрофессионального баланса за месяц. Механик прошёл лестницу разрядов
+      (2 → 3) — рост через квалификацию, а не через завышение k.</p></div>
+    </div>
+    <div class="card"><div class="delta-list" id="deltas"></div></div>
+  </section>
+
+  <!-- §5 epilogue -->
+  <section>
+    <div class="sec-head"><span class="sec-num">§5</span>
+      <div><h2>Эпилог: ротация ключа</h2>
+      <p class="sec-sub">Механик заподозрил компрометацию устройства и отозвал ключ ветки с заменой (§6.7).</p></div>
+    </div>
+    <div class="card epi">
+      <div><div class="k" style="font-family:var(--mono);font-size:10.5px;letter-spacing:.09em;text-transform:uppercase;color:var(--muted)">Сертификат отзыва</div>
+        <div class="big" style="font-size:22px;font-weight:680;margin-top:6px">самопроверяемый ✔</div>
+        <div style="font-size:13px;color:var(--ink-2);margin-top:2px">проверен автономно, без доверия к агрегатору</div></div>
+      <div><div class="k" style="font-family:var(--mono);font-size:10.5px;letter-spacing:.09em;text-transform:uppercase;color:var(--muted)">Ветка 0x7FFFFFFF</div>
+        <div class="big" style="font-size:22px;font-weight:680;margin-top:6px">REPLACED</div>
+        <div style="font-size:13px;color:var(--ink-2);margin-top:2px">63 блока чисто · 0 подозрительных · 0 невалидных после замены</div></div>
+      <div><div class="k" style="font-family:var(--mono);font-size:10.5px;letter-spacing:.09em;text-transform:uppercase;color:var(--muted)">Гарантия</div>
+        <div class="big" style="font-size:22px;font-weight:680;margin-top:6px">история цела</div>
+        <div style="font-size:13px;color:var(--ink-2);margin-top:2px">старый труд остаётся заверенным; новый — только под новым ключом</div></div>
+    </div>
+  </section>
+
+  <div class="note">
+    <b style="color:var(--ink)">Как воспроизвести.</b> Весь прогон — один скрипт:
+    <code>NDAYS=30 sim/economy_month.sh</code>. Он поднимает <code>aggregator_server</code>, создаёт 5 персональных
+    цепей <code>bc</code>, гоняет месяц торговли (работа → приёмка → оплата → приём), слияния, пломбы, пледжи и
+    ротацию ключа, затем <code>collect_stats.sh</code> сводит цифры из эндпойнтов агрегатора и кошельков.
+    Задействованы: identity · specialty/grade · work/accept/pay · transfer send/recv · rates · pledge/ideas · react/copy · seal · merge · discovery · revoke.
+  </div>
+
+  <footer>
+    bc + aggregator_server · C++17 / libsodium / LMDB / CBOR · источники: economy.md §2а,§4 · records.md §11–13 · sync.md §7–8 · blockchain.md §6.7
+  </footer>
+</div>
+
+<script>
+const RATES = {
+  "Пекарь":  [0.9888,0.9858,0.9831,0.9807,0.9786,0.9768,0.9752,0.9739,0.9729,0.9722,0.9572,0.9427,0.9287,0.9152,0.9021,0.8895,0.8773,0.8655,0.8541,0.8431,0.8325,0.8223,0.8125,0.8030,0.7938,0.7731,0.7531,0.7339,0.7154],
+  "Фермер":  [0.9911,0.9913,0.9941,0.9993,1.0067,1.0160,1.0268,1.0388,1.0516,1.0649,1.0783,1.0915,1.0878,1.0833,1.0779,1.0716,1.0646,1.0570,1.0491,1.0412,1.0336,1.0267,1.0209,1.0166,1.0142,1.0140,1.0010,0.9909,0.9837],
+  "Плотник": [null,1.0072,1.0072,1.0133,1.0133,1.0234,1.0234,1.0375,1.0375,1.0403,1.0403,1.0471,1.0471,1.0580,1.0580,1.0732,1.0732,1.0927,1.0927,1.1168,1.1168,1.1458,1.1458,1.1628,1.1628,1.1846,1.1846,1.2114,1.2114],
+  "Механик": [null,null,1.0111,1.0111,1.0111,1.0176,1.0176,1.0176,1.0121,1.0121,1.0121,1.0098,1.0098,1.0098,1.0106,1.0106,1.0106,1.0131,1.0131,1.0131,1.0202,1.0202,1.0202,1.0153,1.0153,1.0153,1.0136,1.0136,1.0136],
+  "Врач":    [null,null,null,1.0450,1.0450,1.0450,1.0450,1.0553,1.0553,1.0553,1.0553,1.0777,1.0777,1.0777,1.0777,1.1128,1.1128,1.1128,1.1128,1.1450,1.1450,1.1450,1.1450,1.1911,1.1911,1.1911,1.1911,1.2447,1.2447],
+};
+const SERIES = [
+  {name:"Пекарь",  who:"Борис", v:"--s0", start:0.989, end:0.715, d:-27.6, hd:"87 ч · 29"},
+  {name:"Фермер",  who:"Анна",  v:"--s1", start:0.991, end:0.984, d:-0.7,  hd:"58 ч · 29"},
+  {name:"Плотник", who:"Вера",  v:"--s2", start:1.007, end:1.211, d:+20.3, hd:"70 ч · 14"},
+  {name:"Механик", who:"Глеб",  v:"--s3", start:1.011, end:1.014, d:+0.3,  hd:"36 ч · 9"},
+  {name:"Врач",    who:"Дарья", v:"--s4", start:1.045, end:1.245, d:+19.1, hd:"14 ч · 7"},
+];
+const NDAY = 29;
+const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+
+// ---------- line chart ----------
+const W=760,H=340, M={t:16,r:78,b:34,l:40};
+const iw=W-M.l-M.r, ih=H-M.t-M.b;
+const yMin=0.68, yMax=1.28;
+const X = d => M.l + (d-1)/(NDAY-1)*iw;      // d: 1..29
+const Y = v => M.t + (yMax-v)/(yMax-yMin)*ih;
+const svg=document.getElementById('chart');
+const NS="http://www.w3.org/2000/svg";
+const el=(n,a)=>{const e=document.createElementNS(NS,n);for(const k in a)e.setAttribute(k,a[k]);return e;};
+
+// gridlines + y labels
+for(let v=0.7; v<=1.25001; v+=0.1){
+  svg.appendChild(el('line',{class:'gl',x1:M.l,y1:Y(v),x2:M.l+iw,y2:Y(v)}));
+  const t=el('text',{class:'axis',x:M.l-8,y:Y(v)+3,'text-anchor':'end'});t.textContent=v.toFixed(1);svg.appendChild(t);
+}
+// reference line at 1.0
+svg.appendChild(el('line',{class:'refline',x1:M.l,y1:Y(1.0),x2:M.l+iw,y2:Y(1.0)}));
+const rt=el('text',{class:'axis-title',x:M.l+2,y:Y(1.0)-5});rt.textContent='базовый час = 1.0';svg.appendChild(rt);
+// x labels
+[1,5,10,15,20,25,29].forEach(d=>{
+  const t=el('text',{class:'axis',x:X(d),y:M.t+ih+18,'text-anchor':'middle'});t.textContent='д'+d;svg.appendChild(t);
+});
+const xt=el('text',{class:'axis-title',x:M.l+iw,y:M.t+ih+32,'text-anchor':'end'});xt.textContent='день месяца →';svg.appendChild(xt);
+// promotion marker at day 15 (0-indexed 14 -> day 15)
+svg.appendChild(el('line',{class:'promo',x1:X(15),y1:M.t,x2:X(15),y2:M.t+ih}));
+const pt=el('text',{class:'promo-t',x:X(15)+4,y:M.t+11});pt.textContent='повышение';svg.appendChild(pt);
+// baseline
+svg.appendChild(el('line',{class:'baseline',x1:M.l,y1:M.t+ih,x2:M.l+iw,y2:M.t+ih}));
+
+// lines + end labels
+SERIES.forEach(s=>{
+  const col=css(s.v);
+  let dstr="",started=false;
+  RATES[s.name].forEach((v,i)=>{
+    if(v==null)return;
+    const x=X(i+1),y=Y(v);
+    dstr += (started?"L":"M")+x.toFixed(1)+" "+y.toFixed(1)+" ";
+    started=true;
+  });
+  const p=el('path',{class:'lp',d:dstr,stroke:col});
+  svg.appendChild(p);
+  const len=p.getTotalLength();p.style.setProperty('--len',len);
+  // end label
+  const lastVal=RATES[s.name][NDAY-1];
+  const lx=X(NDAY)+7, ly=Y(lastVal);
+  const lt=el('text',{class:'end-label',x:lx,y:ly+3.5,fill:col});lt.textContent=s.name;svg.appendChild(lt);
+});
+// cursor + dots
+const cursor=el('line',{class:'cursor',y1:M.t,y2:M.t+ih});svg.appendChild(cursor);
+const dots=SERIES.map(s=>{const c=el('circle',{class:'dot',r:4,fill:css(s.v),stroke:css('--surface'),'stroke-width':1.5});svg.appendChild(c);return c;});
+// legend
+const lg=document.getElementById('legend');
+SERIES.forEach(s=>{const sp=document.createElement('span');sp.innerHTML=`<i style="background:${css(s.v)}"></i>${s.name} · ${s.who}`;lg.appendChild(sp);});
+// rate table
+const rtb=document.getElementById('ratetbl');
+SERIES.forEach(s=>{const tr=document.createElement('tr');
+  const cls=s.d>1?'up':(s.d<-1?'dn':'flat');const sign=s.d>0?'+':'';
+  tr.innerHTML=`<td>${s.name} · ${s.who}</td><td>${s.start.toFixed(3)}</td><td>${s.end.toFixed(3)}</td><td class="${cls}">${sign}${s.d.toFixed(1)}%</td><td>${s.hd}</td>`;
+  rtb.appendChild(tr);});
+
+// hover
+const tip=document.getElementById('tip');
+svg.addEventListener('pointermove',e=>{
+  const r=svg.getBoundingClientRect();
+  const px=(e.clientX-r.left)/r.width*W;
+  let d=Math.round((px-M.l)/iw*(NDAY-1))+1; d=Math.max(1,Math.min(NDAY,d));
+  const gx=X(d);
+  cursor.setAttribute('x1',gx);cursor.setAttribute('x2',gx);cursor.style.opacity=1;
+  let rows="";
+  SERIES.forEach((s,i)=>{const v=RATES[s.name][d-1];
+    if(v==null){dots[i].style.opacity=0;return;}
+    dots[i].setAttribute('cx',gx);dots[i].setAttribute('cy',Y(v));dots[i].style.opacity=1;
+    rows+=`<div class="row"><span style="color:${css(s.v)}">●</span> ${s.name}<b>${v.toFixed(3)}</b></div>`;
+  });
+  tip.innerHTML=`<h4>день ${d} · ${new Date(2026,0,1+d).toLocaleDateString('ru-RU',{day:'numeric',month:'short'})}</h4>${rows}`;
+  tip.style.opacity=1;
+  let tx=(gx/W)*r.width+14; if(tx>r.width-165)tx=(gx/W)*r.width-165;
+  tip.style.left=tx+'px'; tip.style.top=(e.clientY-r.top-10)+'px';
+});
+svg.addEventListener('pointerleave',()=>{tip.style.opacity=0;cursor.style.opacity=0;dots.forEach(d=>d.style.opacity=0);});
+
+// ---------- ledger ----------
+const PEOPLE=[
+  {nm:"Анна",  sp:"Фермер · р.3",  debt:14.59, held:11.60},
+  {nm:"Борис", sp:"Пекарь · р.3",  debt:22.58, held:2.02},
+  {nm:"Вера",  sp:"Плотник · р.4", debt:0.00,  held:37.85},
+  {nm:"Глеб",  sp:"Механик · р.3", debt:1.83,  held:19.42},
+  {nm:"Дарья", sp:"Врач · р.5",    debt:31.89, held:0.00},
+];
+const maxV=Math.max(...PEOPLE.flatMap(p=>[p.debt,p.held]));
+const led=document.getElementById('ledger');
+PEOPLE.forEach(p=>{
+  const dw=p.debt/maxV*50, hw=p.held/maxV*50;
+  const row=document.createElement('div');row.className='lrow';
+  row.innerHTML=`<div class="who"><b>${p.nm}</b><span>${p.sp}</span></div>
+    <div class="bar"><div class="mid"></div>
+      <div class="seg debt" style="width:${dw}%"></div>
+      <div class="seg held" style="width:${hw}%"></div></div>
+    <div class="num"><span class="dv">−${p.debt.toFixed(1)}</span> · <span class="hv">+${p.held.toFixed(1)}</span></div>`;
+  led.appendChild(row);
+});
+
+// ---------- pledges ----------
+const PL=[
+  {nm:"Анна",  amt:"20 ч", cls:"ok",  st:"погашен"},
+  {nm:"Борис", amt:"15 ч", cls:"ok",  st:"погашен"},
+  {nm:"Вера",  amt:"10 ч", cls:"rev", st:"отозван"},
+  {nm:"Глеб",  amt:"8 ч",  cls:"exp", st:"истёк"},
+];
+const plc=document.getElementById('pledges');
+PL.forEach(p=>{const d=document.createElement('div');d.className='pl';
+  d.innerHTML=`<span class="amt">${p.amt}</span><span class="nm">${p.nm}</span><span class="chip ${p.cls}">${p.st}</span>`;
+  plc.appendChild(d);});
+
+// ---------- trust graph ----------
+const g=document.getElementById('graph');
+const gel=(n,a,txt)=>{const e=document.createElementNS(NS,n);for(const k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;return e;};
+const GN=[{nm:"Анна",sp:"Фермер"},{nm:"Борис",sp:"Пекарь"},{nm:"Вера",sp:"Плотник"},{nm:"Глеб",sp:"Механик"},{nm:"Дарья",sp:"Врач"}];
+const GE=[[0,1,"д7"],[1,2,"д14"],[2,3,"д21"],[3,4,"д28"]];
+const gx = i => 46 + i*(460-92)/4;
+const gy = i => (i%2===0? 78 : 138);
+GE.forEach(([a,b,l])=>{
+  g.appendChild(gel('line',{class:'edge',x1:gx(a),y1:gy(a),x2:gx(b),y2:gy(b)}));
+  g.appendChild(gel('text',{class:'edge-t',x:(gx(a)+gx(b))/2,y:(gy(a)+gy(b))/2-5},l));
+});
+GN.forEach((n,i)=>{
+  const grp=gel('g',{class:'node'});
+  grp.appendChild(gel('circle',{cx:gx(i),cy:gy(i),r:20}));
+  grp.appendChild(gel('text',{class:'nm',x:gx(i),y:gy(i)-27},n.nm));
+  grp.appendChild(gel('text',{class:'sp',x:gx(i),y:gy(i)+3.5},n.sp[0]));
+  g.appendChild(grp);
+});
+
+// ---------- deltas ----------
+const dl=document.getElementById('deltas');
+[...SERIES].sort((a,b)=>b.d-a.d).forEach(s=>{
+  const col = s.d>1?'--good':(s.d<-1?'--bad':'--muted');
+  const cls = s.d>1?'up':(s.d<-1?'dn':'flat');
+  const w=Math.min(Math.abs(s.d)/30*50,50);
+  const side = s.d>=0 ? `left:50%;background:var(--good-fill)` : `right:50%;background:var(--bad-fill)`;
+  const sign=s.d>0?'+':'';
+  const row=document.createElement('div');row.className='drow';
+  row.innerHTML=`<div class="nm"><b>${s.name}</b><span>${s.who}</span></div>
+    <div class="dbar"><div class="mid"></div><div class="f" style="${side};width:${w}%"></div></div>
+    <div class="pct ${cls}">${sign}${s.d.toFixed(1)}%</div>`;
+  dl.appendChild(row);
+});
+</script>

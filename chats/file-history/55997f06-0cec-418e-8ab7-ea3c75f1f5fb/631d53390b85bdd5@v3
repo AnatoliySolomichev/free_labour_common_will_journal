@@ -1,0 +1,140 @@
+// Empirical check: 4 personal chains, pairwise merges A↔B, C↔D, then A↔C.
+// Mirrors the UserCtx/pump pattern from modules/sync/tests/test_merge_dialogue.cpp.
+#include "sync/merge_dialogue.h"
+#include "sync/participant_cache.h"
+
+#include <blockchain/blockchain.h>
+#include <blockchain/crypto.h>
+#include <blockchain/serializer.h>
+
+#include <cassert>
+#include <deque>
+#include <filesystem>
+#include <iostream>
+#include <map>
+
+using namespace blockchain;
+using chainsync::MergeConfig;
+using chainsync::MergeDialogue;
+using chainsync::ParticipantCache;
+
+static constexpr NodeIndex LEAF = 0x7FFF'FFFFu;
+
+struct UserCtx {
+    std::filesystem::path         db_path;
+    std::unique_ptr<LmdbStorage>  storage;
+    std::unique_ptr<Validator>    validator;
+    std::unique_ptr<Blockchain>   bc;
+    std::unique_ptr<MergeSession> ms;
+    ParticipantCache              cache;
+
+    KeyPair                      root_kp;
+    KeyPair                      leaf_kp;
+    std::map<NodeIndex, KeyPair> path_keys;
+    std::string                  name;
+
+    UserCtx(const std::filesystem::path& base, const std::string& n) : name(n) {
+        db_path = base / ("user_" + n);
+        std::filesystem::remove_all(db_path);
+        storage   = std::make_unique<LmdbStorage>(db_path);
+        validator = std::make_unique<Validator>(*storage);
+        bc        = std::make_unique<Blockchain>(*storage, *validator);
+        ms        = std::make_unique<MergeSession>(*storage, *validator);
+
+        root_kp      = Crypto::generate_keypair();
+        path_keys[0] = root_kp;
+        bc->create_identity(root_kp);
+        for (NodeIndex idx : path_indices(LEAF))
+            if (path_keys.find(idx) == path_keys.end())
+                path_keys[idx] = Crypto::generate_keypair();
+        bc->ensure_path(root_kp.pub, LEAF,
+                        [&](NodeIndex i) { return path_keys.at(i); });
+        leaf_kp = path_keys.at(LEAF);
+    }
+
+    void append_block(uint8_t seed, Timestamp ts) {
+        bc->append_data_block(root_kp.pub, LEAF, {seed}, leaf_kp, ts);
+    }
+
+    MergeDialogue dialogue(Timestamp ts) {
+        return MergeDialogue(*ms, cache,
+                             MergeConfig{root_kp.pub, LEAF, leaf_kp, ts, 1u});
+    }
+
+    Hash committed_root(const Block& merge_block) const {
+        MergePayload mp = Serializer::decode_merge_payload(
+            merge_block.payload.data(), merge_block.payload.size());
+        return mp.merkle_root;
+    }
+};
+
+static void pump(MergeDialogue& initiator, MergeDialogue& responder) {
+    std::deque<std::vector<uint8_t>> to_responder, to_initiator;
+    for (auto& m : initiator.start()) to_responder.push_back(std::move(m));
+    while (!to_responder.empty() || !to_initiator.empty()) {
+        if (!to_responder.empty()) {
+            auto msg = std::move(to_responder.front());
+            to_responder.pop_front();
+            for (auto& r : responder.on_message(msg.data(), msg.size()))
+                to_initiator.push_back(std::move(r));
+        } else {
+            auto msg = std::move(to_initiator.front());
+            to_initiator.pop_front();
+            for (auto& r : initiator.on_message(msg.data(), msg.size()))
+                to_responder.push_back(std::move(r));
+        }
+    }
+}
+
+static std::string hex(const Hash& h) {
+    static const char* d = "0123456789abcdef";
+    std::string s;
+    for (uint8_t b : h.bytes) { s += d[b >> 4]; s += d[b & 0xF]; }
+    return s.substr(0, 16) + "…";
+}
+
+int main() {
+    auto base = std::filesystem::temp_directory_path() / "four_chains_check";
+    std::filesystem::create_directories(base);
+
+    UserCtx A(base, "alice"), B(base, "bob"), C(base, "carol"), D(base, "dave");
+    A.append_block(0xA1, 1000); B.append_block(0xB1, 1000);
+    C.append_block(0xC1, 1000); D.append_block(0xD1, 1000);
+
+    // Round 1: A↔B and C↔D
+    { MergeDialogue a = A.dialogue(2000), b = B.dialogue(2000); pump(a, b);
+      assert(a.done() && b.done());
+      std::cout << "A↔B ok, union root: " << hex(A.committed_root(*a.merge_block())) << "\n"; }
+    { MergeDialogue c = C.dialogue(2000), d = D.dialogue(2000); pump(c, d);
+      assert(c.done() && d.done());
+      std::cout << "C↔D ok, union root: " << hex(C.committed_root(*c.merge_block())) << "\n"; }
+
+    // Round 2: A↔C — both sides now hold COMPOSITE snapshots
+    Hash top;
+    { MergeDialogue a = A.dialogue(3000), c = C.dialogue(3000); pump(a, c);
+      if (!a.done() || !c.done()) {
+          std::cout << "A↔C FAILED: a='" << a.error() << "' c='" << c.error() << "'\n";
+          return 1;
+      }
+      top = A.committed_root(*a.merge_block());
+      assert(top == C.committed_root(*c.merge_block()));
+      std::cout << "A↔C ok, top root:   " << hex(top) << "\n"; }
+
+    std::cout << "\ncaches after all merges (leaves / compositions):\n";
+    for (UserCtx* u : {&A, &B, &C, &D})
+        std::cout << "  " << u->name << ": " << u->cache.leaf_count()
+                  << " / " << u->cache.composition_count() << "\n";
+
+    // Which leaves can Alice prove against the top root?
+    std::cout << "\nAlice proves vs top root:\n";
+    for (UserCtx* u : {&A, &B, &C, &D}) {
+        Block b0 = u->bc->get_block({u->root_kp.pub, LEAF, 0});
+        Hash leaf = MerkleTree::leaf_hash(ExternalRef{b0.address, Crypto::hash_block(b0)});
+        auto proof = A.cache.build_proof(top, leaf);
+        std::cout << "  " << u->name << ": " << (proof ? "provable" : "no proof (leaf not in cache)") << "\n";
+    }
+
+    std::filesystem::remove_all(base);
+    std::cout << "\nall good\n";
+    return 0;
+}

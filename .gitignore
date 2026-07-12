@@ -1,0 +1,20 @@
+# ── секреты: никогда не коммитить ──────────────────────────────────
+**/.credentials.json
+**/.credentials*.json
+**/*.pem
+**/*.key
+**/id_rsa*
+.env
+.env.*
+
+# ── регенерируемый шум Claude (если скопирован вручную) ────────────
+chats/cache/
+chats/paste-cache/
+chats/downloads/
+chats/plugins/
+
+# ── шум ОС / офиса ────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+*~
+.~lock.*#

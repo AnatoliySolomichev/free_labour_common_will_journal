@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(cmake --build build --target bc_cli)",
+      "Bash(cmake --build /workspace/build)",
+      "Bash(./modules/blockchain/blockchain_tests --gtest_filter='Merkle.*:Serializer.*')",
+      "Bash(./modules/blockchain/blockchain_tests --gtest_filter='Hll.*')"
+    ]
+  },
+  "model": "opus",
+  "effortLevel": "xhigh",
+  "tui": "fullscreen",
+  "theme": "dark"
+}
